@@ -1,223 +1,322 @@
 // models/User.js
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 
-const UserSchema = new mongoose.Schema({
-  firstName: {
-    type: String,
-    required: true,
-    trim: true,
-  },
-
-  lastName: {
-    type: String,
-    required: true,
-    trim: true,
-  },
-
-  email: {
-    type: String,
-    required: true,
-    unique: true, // auto-creates index
-    lowercase: true,
-  },
-
-  phone: {
-    type: String,
-    required: true,
-    unique: true, // auto-creates index
-  },
-
-  password: {
-    type: String,
-    required: true,
-  },
-
-  pin: {
-    type: String,
-  }, // 4-digit transaction PIN (hashed)
-
-  role: {
-    type: String,
-    enum: ['user', 'admin', 'reseller'],
-    default: 'user',
-  },
-
-  referralCode: {
-    type: String,
-    unique: true,
-    sparse: true, // allow multiple users without a code (pending registrations)
-    uppercase: true,
-    trim: true,
-  },
-
-  referredBy: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'User',
-  },
-
-  // Phone verification fields
-  isPhoneVerified: {
-    type: Boolean,
-    default: false,
-  },
-  phoneVerifiedAt: {
-    type: Date,
-  },
-
-  // Email verification fields
-  isEmailVerified: {
-    type: Boolean,
-    default: false,
-  },
-  verifiedAt: {
-    type: Date,
-  },
-
-  termsAcceptedAt: {
-    type: Date,
-  },
-
-  // OTP fields
-  otp: {
-    code: {
+const UserSchema = new mongoose.Schema(
+  {
+    firstName: {
       type: String,
+      required: true,
+      trim: true,
+      minlength: 2,
+      maxlength: 20,
     },
-    purpose: {
-      type: String,
-      enum: ['registration', 'password_reset', 'pin_reset', 'login'],
-    },
-    expiresAt: {
-      type: Date,
-    },
-    sentAt: {
-      type: Date,
-    },
-    attempts: {
-      type: Number,
-      default: 0,
-    },
-    verified: {
-      type: Boolean,
-      default: false,
-    },
-  },
 
-  // Temporary storage for pending registration
-  pendingRegistration: {
-    firstName: { type: String },
-    lastName: { type: String },
-    email: { type: String },
-    phone: { type: String },
-    password: { type: String },
+    lastName: {
+      type: String,
+      required: true,
+      trim: true,
+      minlength: 2,
+      maxlength: 20,
+    },
+
+    email: {
+      type: String,
+      required: true,
+      unique: true,
+      lowercase: true,
+      trim: true,
+    },
+
+    phone: {
+      type: String,
+      required: [true, 'Phone number is required'],
+      unique: true,
+      trim: true,
+      match: [
+        /^0[789][01]\d{8}$/,
+        'Enter a valid Nigerian phone number',
+      ],
+    },
+
+    password: {
+      type: String,
+      required: [true, 'Password is required'],
+      minlength: [8, 'Password must be at least 8 characters'],
+    },
+
+    pin: {
+      type: String,
+      required: [true, 'PIN is required'],
+      match: [
+        /^\d{4}$/,
+        'Enter a valid 4-digit PIN',
+      ],
+    },
+
+    role: {
+      type: String,
+      enum: ['user', 'admin', 'reseller'],
+      default: 'user',
+    },
+
+    referralCode: {
+      type: String,
+      unique: true,
+      sparse: true,
+      uppercase: true,
+      trim: true,
+    },
+
     referredBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
     },
-    referralCodeInput: { type: String },
-    createdAt: {
+
+    // Optional KYC verification
+    // Not required during registration
+    isNinVerified: {
+      type: Boolean,
+      default: false,
+    },
+
+    ninVerifiedAt: {
       type: Date,
-      default: Date.now,
+      default: null,
     },
-  },
 
-  // Password reset fields
-  passwordResetToken: {
-    type: String,
-  },
-  passwordResetExpires: {
-    type: Date,
-  },
+    ninHash: {
+      type: String,
+      unique: true,
+      sparse: true,
+      select: false,
+    },
 
-  // Beneficiaries
-  beneficiaries: [
-    {
+    // Retained for compatibility with existing KYC services.
+    // Do not populate during basic registration.
+    pendingNin: {
+      type: String,
+      select: false,
+    },
+
+    identity: {
+      firstName: { type: String },
+      lastName: { type: String },
+      dateOfBirth: { type: String },
+      gender: { type: String },
       phone: { type: String },
-      network: { type: String },
-      nickname: { type: String },
-      type: { type: String },
     },
-  ],
 
-  // Login tracking
-  lastLoginAt: { type: Date },
-  lastLoginIP: { type: String },
-  lastLoginUserAgent: { type: String },
-}, { timestamps: true });
+    // Phone verification
+    isPhoneVerified: {
+      type: Boolean,
+      default: false,
+    },
 
-// ─── INDEXES ───────────────────────────────────────────────────────────────
-// email and phone already have unique indexes from the schema definitions.
-// Add a TTL index so expired OTPs get cleaned up automatically.
-UserSchema.index({ 'otp.expiresAt': 1 }, { expireAfterSeconds: 0 });
+    phoneVerifiedAt: {
+      type: Date,
+    },
 
-// ─── MIDDLEWARE ────────────────────────────────────────────────────────────
+    // Email verification
+    isEmailVerified: {
+      type: Boolean,
+      default: false,
+    },
+
+    emailVerifiedAt: {
+      type: Date,
+    },
+
+    verifiedAt: {
+      type: Date,
+    },
+
+    termsAcceptedAt: {
+      type: Date,
+    },
+
+    // OTP verification
+    otp: {
+      code: {
+        type: String,
+      },
+
+      purpose: {
+        type: String,
+        enum: [
+          'registration',
+          'password_reset',
+          'pin_reset',
+          'login',
+        ],
+      },
+
+      expiresAt: {
+        type: Date,
+      },
+
+      sentAt: {
+        type: Date,
+      },
+
+      attempts: {
+        type: Number,
+        default: 0,
+      },
+
+      verified: {
+        type: Boolean,
+        default: false,
+      },
+    },
+
+    // Legacy registration compatibility
+    pendingRegistration: {
+      firstName: { type: String },
+      lastName: { type: String },
+      email: { type: String },
+      phone: { type: String },
+      password: { type: String, select: false },
+
+      referredBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      },
+
+      referralCodeInput: {
+        type: String,
+      },
+
+      createdAt: {
+        type: Date,
+      },
+    },
+
+    // Password reset
+    passwordResetToken: {
+      type: String,
+    },
+
+    passwordResetExpires: {
+      type: Date,
+    },
+
+    // Beneficiaries
+    beneficiaries: [
+      {
+        phone: { type: String },
+        network: { type: String },
+        nickname: { type: String },
+        type: { type: String },
+      },
+    ],
+
+    // Login tracking
+    lastLoginAt: {
+      type: Date,
+    },
+
+    lastLoginIP: {
+      type: String,
+    },
+
+    lastLoginUserAgent: {
+      type: String,
+    },
+  },
+
+  {
+    timestamps: true,
+
+    // Prevent sensitive fields from appearing in JSON responses
+    toJSON: {
+      transform(_doc, ret) {
+        delete ret.password;
+        delete ret.pin;
+        delete ret.otp;
+        delete ret.ninHash;
+        delete ret.pendingNin;
+        delete ret.identity;
+        delete ret.pendingRegistration;
+        delete ret.passwordResetToken;
+        delete ret.passwordResetExpires;
+        delete ret.__v;
+
+        return ret;
+      },
+    },
+  }
+);
+
+// Do not create a TTL index on otp.expiresAt.
+// It would delete the entire user document.
+
+// Middleware
 UserSchema.pre('save', async function () {
-  // Hash password if modified
+  // Hash password
   if (this.isModified('password')) {
     this.password = await bcrypt.hash(this.password, 12);
   }
 
-  // Hash PIN if modified
+  // Hash transaction PIN
   if (this.isModified('pin') && this.pin) {
     this.pin = await bcrypt.hash(this.pin, 12);
   }
 
-  // Auto-generate a unique referral code if missing
+  // Generate referral code
   if (!this.referralCode) {
-    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no I/O/0/1
-    let code;
-    let exists = true;
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
-    while (exists) {
-      const suffix = Array.from({ length: 6 })
-        .map(() => alphabet[Math.floor(Math.random() * alphabet.length)])
-        .join('');
-      code = `TUN-${suffix}`;
-      exists = await mongoose.models.User.exists({ referralCode: code });
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const suffix = Array.from(
+        { length: 6 },
+        () => alphabet[crypto.randomInt(alphabet.length)]
+      ).join('');
+
+      const code = `TUN-${suffix}`;
+
+      const exists = await mongoose.models.User.exists({
+        referralCode: code,
+      });
+
+      if (!exists) {
+        this.referralCode = code;
+        break;
+      }
     }
 
-    this.referralCode = code;
+    if (!this.referralCode) {
+      throw new Error('Unable to generate referral code');
+    }
   }
 });
 
-// ─── METHODS ───────────────────────────────────────────────────────────────
-
-/**
- * Compare entered password with hashed password
- */
+// Password comparison
 UserSchema.methods.matchPassword = function (entered) {
   return bcrypt.compare(entered, this.password);
 };
 
-/**
- * Compare entered PIN with hashed PIN
- */
+// Transaction PIN comparison
 UserSchema.methods.matchPIN = function (entered) {
   if (!this.pin) return false;
+
   return bcrypt.compare(entered, this.pin);
 };
 
-/**
- * Check if OTP is valid and not expired
- */
-UserSchema.methods.isOTPValid = function (otp) {
-  return this.otp?.code === otp && Date.now() < this.otp?.expiresAt;
-};
-
-/**
- * Clear OTP fields after verification
- */
+// Clear OTP
 UserSchema.methods.clearOTP = function () {
   this.otp = undefined;
 };
 
-/**
- * Verify email and mark as verified
- */
+// Verify email
 UserSchema.methods.verifyEmail = async function () {
   this.isEmailVerified = true;
+  this.emailVerifiedAt = new Date();
   this.verifiedAt = new Date();
+
   this.clearOTP();
+
   return this.save();
 };
 
