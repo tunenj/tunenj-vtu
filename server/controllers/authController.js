@@ -8,7 +8,15 @@ import Wallet from '../models/Wallet.js';
 import { emailService } from '../services/emailService/index.js';
 import OTPService from '../services/otpService.js';
 
+import {
+  setAuthCookies,
+  setAccessCookie,
+  clearAuthCookies,
+} from '../utils/cookies.js';
+
+// ============================================================
 // CONSTANTS
+// ============================================================
 
 const REG_OTP_LENGTH = 4;
 const RESET_OTP_LENGTH = 4;
@@ -26,7 +34,11 @@ const PASSWORD_REGEX =
 const PASSWORD_RULE_MESSAGE =
   'Password must be at least 8 characters and include an uppercase letter, a lowercase letter, a number, and a symbol';
 
+// ============================================================
 // HELPER FUNCTIONS
+// ============================================================
+
+// Generate JWT tokens
 
 const generateTokens = (userId) => {
   const accessToken = jwt.sign(
@@ -44,6 +56,8 @@ const generateTokens = (userId) => {
   return { accessToken, refreshToken };
 };
 
+// Normalize Nigerian phone numbers
+
 const normalizePhone = (value = '') => {
   let phone = String(value).replace(/[\s-]/g, '');
 
@@ -59,21 +73,34 @@ const normalizePhone = (value = '') => {
   return phone;
 };
 
+// Normalize email address
+
 const normalizeEmail = (value = '') =>
   String(value).trim().toLowerCase();
+
+// Allow login with email or phone number
 
 const identifierQuery = (identifier) =>
   identifier.includes('@')
     ? { email: normalizeEmail(identifier) }
     : { phone: normalizePhone(identifier) };
 
+// Check account verification
+
 const isAccountVerified = (user) =>
-  Boolean(user.isEmailVerified || user.isPhoneVerified);
+  Boolean(
+    user.isEmailVerified ||
+    user.isPhoneVerified
+  );
+
+// Validate password
 
 const isValidPassword = (password) =>
   typeof password === 'string' &&
   PASSWORD_REGEX.test(password) &&
   Buffer.byteLength(password, 'utf8') <= 72;
+
+// Generate registration OTP
 
 const generateRegistrationOTP = () =>
   crypto
@@ -81,11 +108,15 @@ const generateRegistrationOTP = () =>
     .toString()
     .padStart(REG_OTP_LENGTH, '0');
 
+// Generate password reset OTP
+
 const generateResetOTP = () =>
   crypto
     .randomInt(0, 10 ** RESET_OTP_LENGTH)
     .toString()
     .padStart(RESET_OTP_LENGTH, '0');
+
+// Build hashed OTP object
 
 const buildOtp = async (otp, purpose) => ({
   code: await OTPService.hashOTP(otp),
@@ -96,6 +127,8 @@ const buildOtp = async (otp, purpose) => ({
   verified: false,
 });
 
+// Check OTP resend cooldown
+
 const isCoolingDown = (user) => {
   const sentAt = user.otp?.sentAt;
 
@@ -105,24 +138,33 @@ const isCoolingDown = (user) => {
     : false;
 };
 
+// Calculate remaining cooldown time
+
 const cooldownSecondsLeft = (user) =>
   Math.max(
     1,
     Math.ceil(
       (
         RESEND_COOLDOWN_MS -
-        (Date.now() -
-          new Date(user.otp.sentAt).getTime())
+        (
+          Date.now() -
+          new Date(user.otp.sentAt).getTime()
+        )
       ) / 1000
     )
   );
+
+// Send registration verification code
 
 const sendRegistrationCode = async ({
   email,
   otp,
 }) => {
   try {
-    await emailService.sendRegistrationOTP(email, otp);
+    await emailService.sendRegistrationOTP(
+      email,
+      otp
+    );
 
     return true;
   } catch (error) {
@@ -135,7 +177,9 @@ const sendRegistrationCode = async ({
   }
 };
 
-// Public user response
+// ============================================================
+// PUBLIC USER RESPONSE
+// ============================================================
 
 const publicUser = (user) => ({
   id: user._id,
@@ -146,12 +190,25 @@ const publicUser = (user) => ({
   phoneNumber: user.phone,
   referralCode: user.referralCode,
   role: user.role,
-  isEmailVerified: Boolean(user.isEmailVerified),
-  isPhoneVerified: Boolean(user.isPhoneVerified),
-  isNinVerified: Boolean(user.isNinVerified),
+
+  isEmailVerified: Boolean(
+    user.isEmailVerified
+  ),
+
+  isPhoneVerified: Boolean(
+    user.isPhoneVerified
+  ),
+
+  isNinVerified: Boolean(
+    user.isNinVerified
+  ),
+
+  isPinSet: Boolean(user.isPinSet),
 });
 
-// Public wallet response
+// ============================================================
+// PUBLIC WALLET RESPONSE
+// ============================================================
 
 const publicWallet = (wallet) => {
   if (!wallet) return null;
@@ -160,30 +217,34 @@ const publicWallet = (wallet) => {
     balance: wallet.balance ?? 0,
     currency: wallet.currency || 'NGN',
 
-    virtualAccount: wallet.virtualAccount?.accountNumber
-      ? {
-          accountNumber:
-            wallet.virtualAccount.accountNumber,
+    virtualAccount:
+      wallet.virtualAccount?.accountNumber
+        ? {
+            accountNumber:
+              wallet.virtualAccount.accountNumber,
 
-          bankName:
-            wallet.virtualAccount.bankName,
+            bankName:
+              wallet.virtualAccount.bankName,
 
-          accountName:
-            wallet.virtualAccount.accountName,
+            accountName:
+              wallet.virtualAccount.accountName,
 
-          provider:
-            wallet.virtualAccount.provider,
-        }
-      : null,
+            provider:
+              wallet.virtualAccount.provider,
+          }
+        : null,
   };
 };
 
-// Create an internal wallet without Monnify
+// ============================================================
+// CREATE INTERNAL WALLET
+// ============================================================
 
 const ensureWallet = async (user) => {
   return Wallet.findOneAndUpdate(
-    { user: user._id },
-
+    {
+      user: user._id,
+    },
     {
       $setOnInsert: {
         user: user._id,
@@ -191,7 +252,6 @@ const ensureWallet = async (user) => {
         currency: 'NGN',
       },
     },
-
     {
       upsert: true,
       new: true,
@@ -216,8 +276,6 @@ export const register = async (req, res) => {
       acceptedTerms,
     } = req.body;
 
-    // Accept phoneNumber and support the old phone field
-
     const phone = normalizePhone(
       req.body.phoneNumber ?? req.body.phone
     );
@@ -239,11 +297,13 @@ export const register = async (req, res) => {
     const errors = {};
 
     if (first.length < 2 || first.length > 50) {
-      errors.firstName = 'Enter a valid first name';
+      errors.firstName =
+        'Enter a valid first name';
     }
 
     if (last.length < 2 || last.length > 50) {
-      errors.lastName = 'Enter a valid last name';
+      errors.lastName =
+        'Enter a valid last name';
     }
 
     if (!PHONE_REGEX.test(phone)) {
@@ -252,7 +312,8 @@ export const register = async (req, res) => {
     }
 
     if (!EMAIL_REGEX.test(email)) {
-      errors.email = 'Enter a valid email address';
+      errors.email =
+        'Enter a valid email address';
     }
 
     if (!isValidPassword(password)) {
@@ -260,8 +321,6 @@ export const register = async (req, res) => {
         PASSWORD_RULE_MESSAGE +
         '. Password must not exceed 72 bytes.';
     }
-
-    // Confirm password is optional
 
     if (
       confirmPassword !== undefined &&
@@ -274,12 +333,13 @@ export const register = async (req, res) => {
     if (Object.keys(errors).length > 0) {
       return res.status(400).json({
         success: false,
-        message: 'Please check the highlighted fields',
+        message:
+          'Please check the highlighted fields',
         errors,
       });
     }
 
-    // Optional referral code
+    // Validate optional referral code
 
     let referrer = null;
 
@@ -296,30 +356,41 @@ export const register = async (req, res) => {
         return res.status(400).json({
           success: false,
           message: 'Referral code not found',
+
           errors: {
-            referralCode: 'Invalid referral code',
+            referralCode:
+              'Invalid referral code',
           },
         });
       }
     }
 
-    // Check duplicate email and phone number
+    // Check duplicate email and phone
 
-    const emailUser = await User.findOne({ email });
+    const emailUser = await User.findOne({
+      email,
+    });
 
-    const phoneUser = await User.findOne({ phone });
+    const phoneUser = await User.findOne({
+      phone,
+    });
 
     const conflict = {};
 
-    if (emailUser && isAccountVerified(emailUser)) {
-      conflict.email = 'Email already registered';
+    if (
+      emailUser &&
+      isAccountVerified(emailUser)
+    ) {
+      conflict.email =
+        'Email already registered';
     }
 
     if (
       phoneUser &&
       (
         !emailUser ||
-        String(phoneUser._id) !== String(emailUser._id)
+        String(phoneUser._id) !==
+          String(emailUser._id)
       )
     ) {
       conflict.phoneNumber =
@@ -334,7 +405,7 @@ export const register = async (req, res) => {
       });
     }
 
-    // Only reuse an account with the same email
+    // Reuse pending registration
 
     let user = emailUser;
 
@@ -343,11 +414,13 @@ export const register = async (req, res) => {
       user.otp?.purpose === 'registration' &&
       isCoolingDown(user)
     ) {
-      const retryAfter = cooldownSecondsLeft(user);
+      const retryAfter =
+        cooldownSecondsLeft(user);
 
       return res.status(429).json({
         success: false,
-        message: `Please wait ${retryAfter} seconds before requesting another code`,
+        message:
+          `Please wait ${retryAfter} seconds before requesting another code`,
         retryAfter,
       });
     }
@@ -361,7 +434,7 @@ export const register = async (req, res) => {
       'registration'
     );
 
-    // Update pending registration
+    // Update existing pending registration
 
     if (user) {
       user.firstName = first;
@@ -429,7 +502,7 @@ export const register = async (req, res) => {
 
     await user.save();
 
-    // Send email OTP
+    // Send email verification OTP
 
     const sent = await sendRegistrationCode({
       email,
@@ -446,6 +519,7 @@ export const register = async (req, res) => {
 
     return res.status(200).json({
       success: true,
+
       message:
         `We sent a ${REG_OTP_LENGTH}-digit code to your email. Valid for 10 minutes.`,
 
@@ -466,11 +540,15 @@ export const register = async (req, res) => {
       });
     }
 
-    console.error('Registration error:', error);
+    console.error(
+      'Registration error:',
+      error
+    );
 
     return res.status(500).json({
       success: false,
-      message: 'Something went wrong. Please try again.',
+      message:
+        'Something went wrong. Please try again.',
     });
   }
 };
@@ -480,7 +558,10 @@ export const register = async (req, res) => {
 // POST /api/auth/register/verify
 // ============================================================
 
-export const verifyRegistration = async (req, res) => {
+export const verifyRegistration = async (
+  req,
+  res
+) => {
   try {
     const email = normalizeEmail(req.body.email);
 
@@ -490,7 +571,9 @@ export const verifyRegistration = async (req, res) => {
 
     if (
       !EMAIL_REGEX.test(email) ||
-      !new RegExp(`^\\d{${REG_OTP_LENGTH}}$`).test(code)
+      !new RegExp(
+        `^\\d{${REG_OTP_LENGTH}}$`
+      ).test(code)
     ) {
       return res.status(400).json({
         success: false,
@@ -501,8 +584,15 @@ export const verifyRegistration = async (req, res) => {
 
     const user = await User.findOne({
       email,
-      isEmailVerified: { $ne: true },
-      isPhoneVerified: { $ne: true },
+
+      isEmailVerified: {
+        $ne: true,
+      },
+
+      isPhoneVerified: {
+        $ne: true,
+      },
+
       'otp.purpose': 'registration',
       'otp.verified': false,
     });
@@ -528,7 +618,7 @@ export const verifyRegistration = async (req, res) => {
       });
     }
 
-    // Check maximum attempts
+    // Check maximum OTP attempts
 
     if (user.otp.attempts >= OTP_MAX_ATTEMPTS) {
       return res.status(400).json({
@@ -540,13 +630,26 @@ export const verifyRegistration = async (req, res) => {
 
     const otpFilter = {
       _id: user._id,
-      isEmailVerified: { $ne: true },
-      isPhoneVerified: { $ne: true },
+
+      isEmailVerified: {
+        $ne: true,
+      },
+
+      isPhoneVerified: {
+        $ne: true,
+      },
+
       'otp.code': user.otp.code,
       'otp.purpose': 'registration',
       'otp.verified': false,
-      'otp.expiresAt': { $gt: new Date() },
-      'otp.attempts': { $lt: OTP_MAX_ATTEMPTS },
+
+      'otp.expiresAt': {
+        $gt: new Date(),
+      },
+
+      'otp.attempts': {
+        $lt: OTP_MAX_ATTEMPTS,
+      },
     };
 
     // Verify hashed OTP
@@ -564,7 +667,9 @@ export const verifyRegistration = async (req, res) => {
             'otp.attempts': 1,
           },
         },
-        { new: true }
+        {
+          new: true,
+        }
       );
 
       if (!updated) {
@@ -577,6 +682,7 @@ export const verifyRegistration = async (req, res) => {
 
       return res.status(400).json({
         success: false,
+
         message:
           updated.otp.attempts >= OTP_MAX_ATTEMPTS
             ? 'Too many wrong attempts. Request a new code.'
@@ -584,38 +690,38 @@ export const verifyRegistration = async (req, res) => {
 
         attemptsLeft: Math.max(
           0,
-          OTP_MAX_ATTEMPTS - updated.otp.attempts
+          OTP_MAX_ATTEMPTS -
+            updated.otp.attempts
         ),
       });
     }
 
-    // Create wallet without calling Monnify
+    // Create internal wallet without Monnify
 
     const wallet = await ensureWallet(user);
 
-    // Mark email as verified and consume OTP atomically
+    // Verify email and consume OTP atomically
 
-    const verifiedUser = await User.findOneAndUpdate(
-      otpFilter,
+    const verifiedUser =
+      await User.findOneAndUpdate(
+        otpFilter,
+        {
+          $set: {
+            isEmailVerified: true,
+            emailVerifiedAt: new Date(),
+            verifiedAt: new Date(),
+          },
 
-      {
-        $set: {
-          isEmailVerified: true,
-          emailVerifiedAt: new Date(),
-          verifiedAt: new Date(),
+          $unset: {
+            otp: 1,
+            pendingRegistration: 1,
+            pendingNin: 1,
+          },
         },
-
-        $unset: {
-          otp: 1,
-          pendingRegistration: 1,
-          pendingNin: 1,
-        },
-      },
-
-      {
-        new: true,
-      }
-    );
+        {
+          new: true,
+        }
+      );
 
     if (!verifiedUser) {
       return res.status(400).json({
@@ -625,9 +731,7 @@ export const verifyRegistration = async (req, res) => {
       });
     }
 
-    // Phone remains unverified because only email OTP was used
-
-    // Send welcome email without blocking registration
+    // Send welcome email
 
     Promise.resolve()
       .then(() =>
@@ -645,14 +749,27 @@ export const verifyRegistration = async (req, res) => {
 
     // Generate authentication tokens
 
-    const { accessToken, refreshToken } =
-      generateTokens(verifiedUser._id);
+    const {
+      accessToken,
+      refreshToken,
+    } = generateTokens(verifiedUser._id);
+
+    // Store tokens in HttpOnly cookies
+
+    setAuthCookies(
+      res,
+      accessToken,
+      refreshToken
+    );
+
+    res.setHeader(
+      'Cache-Control',
+      'no-store'
+    );
 
     return res.status(201).json({
       success: true,
       message: 'Registration successful',
-      accessToken,
-      refreshToken,
       user: publicUser(verifiedUser),
       wallet: publicWallet(wallet),
     });
@@ -664,7 +781,8 @@ export const verifyRegistration = async (req, res) => {
 
     return res.status(500).json({
       success: false,
-      message: 'Something went wrong. Please try again.',
+      message:
+        'Something went wrong. Please try again.',
     });
   }
 };
@@ -686,7 +804,10 @@ export const login = async (req, res) => {
 
     const { password } = req.body;
 
-    if (!identifier || typeof password !== 'string') {
+    if (
+      !identifier ||
+      typeof password !== 'string'
+    ) {
       return res.status(400).json({
         success: false,
         message:
@@ -694,9 +815,11 @@ export const login = async (req, res) => {
       });
     }
 
+    // Explicitly select password
+
     const user = await User.findOne(
       identifierQuery(identifier)
-    );
+    ).select('+password');
 
     if (
       !user ||
@@ -708,15 +831,20 @@ export const login = async (req, res) => {
       });
     }
 
+    // Check account verification
+
     if (!isAccountVerified(user)) {
       return res.status(403).json({
         success: false,
         message:
           'Please verify your account to continue',
+
         needsVerification: true,
         email: user.email,
       });
     }
+
+    // Update login information
 
     user.lastLoginAt = new Date();
 
@@ -728,39 +856,101 @@ export const login = async (req, res) => {
 
     await user.save();
 
-    // Ensure verified users have a wallet
+    // Ensure user has a wallet
 
     const wallet = await ensureWallet(user);
 
-    const { accessToken, refreshToken } =
-      generateTokens(user._id);
+    // Generate authentication tokens
+
+    const {
+      accessToken,
+      refreshToken,
+    } = generateTokens(user._id);
+
+    // Store tokens in HttpOnly cookies
+
+    setAuthCookies(
+      res,
+      accessToken,
+      refreshToken
+    );
+
+    res.setHeader(
+      'Cache-Control',
+      'no-store'
+    );
+
+    // Do not return JWT tokens in JSON
 
     return res.status(200).json({
       success: true,
       message: 'Login successful',
-      accessToken,
-      refreshToken,
       user: publicUser(user),
       wallet: publicWallet(wallet),
     });
   } catch (error) {
-    console.error('Login error:', error);
+    console.error(
+      'Login error:',
+      error
+    );
 
     return res.status(500).json({
       success: false,
-      message: 'Something went wrong. Please try again.',
+      message:
+        'Something went wrong. Please try again.',
     });
   }
 };
 
 // ============================================================
-// REFRESH TOKEN
+// GET AUTHENTICATED USER
+// GET /api/auth/me
+// ============================================================
+
+export const getMe = async (req, res) => {
+  try {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Not authenticated',
+      });
+    }
+
+    res.setHeader(
+      'Cache-Control',
+      'no-store'
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: 'User retrieved successfully',
+      data: publicUser(req.user),
+    });
+  } catch (error) {
+    console.error(
+      'Get authenticated user error:',
+      error.name
+    );
+
+    return res.status(500).json({
+      success: false,
+      message:
+        'Unable to retrieve user information',
+    });
+  }
+};
+
+// ============================================================
+// REFRESH ACCESS TOKEN
 // POST /api/auth/refresh
 // ============================================================
 
 export const refresh = async (req, res) => {
   try {
-    const { refreshToken } = req.body;
+    // Retrieve refresh token from HttpOnly cookie
+
+    const refreshToken =
+      req.cookies?.refreshToken;
 
     if (!refreshToken) {
       return res.status(401).json({
@@ -769,31 +959,71 @@ export const refresh = async (req, res) => {
       });
     }
 
+    // Verify refresh token
+
     const decoded = jwt.verify(
       refreshToken,
       process.env.JWT_REFRESH_SECRET
     );
 
-    const user = await User.findById(
-      decoded.id
-    ).select('-password -pin');
+    if (!decoded.id) {
+      clearAuthCookies(res);
 
-    if (!user || !isAccountVerified(user)) {
       return res.status(401).json({
         success: false,
         message: 'Invalid refresh token',
       });
     }
 
-    const { accessToken } =
-      generateTokens(user._id);
+    const user = await User.findById(
+      decoded.id
+    ).select('-password -pin');
+
+    if (
+      !user ||
+      !isAccountVerified(user)
+    ) {
+      clearAuthCookies(res);
+
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid refresh token',
+      });
+    }
+
+    // Generate new access token
+
+    const accessToken = jwt.sign(
+      {
+        id: user._id,
+      },
+      process.env.JWT_SECRET,
+      {
+        expiresIn: '10m',
+      }
+    );
+
+    // Update access token cookie only
+
+    setAccessCookie(
+      res,
+      accessToken
+    );
+
+    res.setHeader(
+      'Cache-Control',
+      'no-store'
+    );
 
     return res.status(200).json({
       success: true,
-      accessToken,
+      message:
+        'Access token refreshed successfully',
     });
   } catch (error) {
     if (error.name === 'TokenExpiredError') {
+      clearAuthCookies(res);
+
       return res.status(401).json({
         success: false,
         message:
@@ -801,9 +1031,27 @@ export const refresh = async (req, res) => {
       });
     }
 
-    return res.status(401).json({
+    if (
+      error.name === 'JsonWebTokenError' ||
+      error.name === 'NotBeforeError'
+    ) {
+      clearAuthCookies(res);
+
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid refresh token',
+      });
+    }
+
+    console.error(
+      'Refresh token error:',
+      error.name
+    );
+
+    return res.status(500).json({
       success: false,
-      message: 'Invalid refresh token',
+      message:
+        'Unable to refresh your session',
     });
   }
 };
@@ -815,13 +1063,25 @@ export const refresh = async (req, res) => {
 
 export const logout = async (req, res) => {
   try {
+    // Clear access and refresh token cookies
+
+    clearAuthCookies(res);
+
+    res.setHeader(
+      'Cache-Control',
+      'no-store'
+    );
+
     return res.status(200).json({
       success: true,
       message: 'Logged out successfully',
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
-    console.error('Logout error:', error);
+    console.error(
+      'Logout error:',
+      error
+    );
 
     return res.status(500).json({
       success: false,
@@ -835,7 +1095,10 @@ export const logout = async (req, res) => {
 // POST /api/auth/change-password
 // ============================================================
 
-export const changePassword = async (req, res) => {
+export const changePassword = async (
+  req,
+  res
+) => {
   try {
     const {
       currentPassword,
@@ -869,13 +1132,18 @@ export const changePassword = async (req, res) => {
     if (!isValidPassword(newPassword)) {
       return res.status(400).json({
         success: false,
+
         message:
           PASSWORD_RULE_MESSAGE +
           '. Password must not exceed 72 bytes.',
       });
     }
 
-    const user = await User.findById(userId);
+    // Retrieve user with password
+
+    const user = await User.findById(
+      userId
+    ).select('+password');
 
     if (!user) {
       return res.status(404).json({
@@ -884,6 +1152,8 @@ export const changePassword = async (req, res) => {
       });
     }
 
+    // Verify current password
+
     const isMatch = await user.matchPassword(
       currentPassword
     );
@@ -891,9 +1161,12 @@ export const changePassword = async (req, res) => {
     if (!isMatch) {
       return res.status(401).json({
         success: false,
-        message: 'Current password is incorrect',
+        message:
+          'Current password is incorrect',
       });
     }
+
+    // Update password
 
     user.password = newPassword;
 
@@ -903,14 +1176,28 @@ export const changePassword = async (req, res) => {
 
     await user.save();
 
-    const { accessToken, refreshToken } =
-      generateTokens(user._id);
+    // Generate new authentication tokens
+
+    const {
+      accessToken,
+      refreshToken,
+    } = generateTokens(user._id);
+
+    setAuthCookies(
+      res,
+      accessToken,
+      refreshToken
+    );
+
+    res.setHeader(
+      'Cache-Control',
+      'no-store'
+    );
 
     return res.status(200).json({
       success: true,
-      message: 'Password changed successfully',
-      accessToken,
-      refreshToken,
+      message:
+        'Password changed successfully',
     });
   } catch (error) {
     console.error(
@@ -920,7 +1207,8 @@ export const changePassword = async (req, res) => {
 
     return res.status(500).json({
       success: false,
-      message: 'Unable to change password',
+      message:
+        'Unable to change password',
     });
   }
 };
@@ -930,19 +1218,26 @@ export const changePassword = async (req, res) => {
 // POST /api/auth/forgot-password
 // ============================================================
 
-export const sendPasswordResetOTP = async (req, res) => {
+export const sendPasswordResetOTP = async (
+  req,
+  res
+) => {
   try {
     const email = normalizeEmail(req.body.email);
 
     if (!EMAIL_REGEX.test(email)) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide a valid email address',
+        message:
+          'Please provide a valid email address',
       });
     }
 
+    // Generic response prevents direct account enumeration
+
     const response = {
       success: true,
+
       message:
         'If your email is registered, you will receive a password reset OTP',
 
@@ -964,6 +1259,8 @@ export const sendPasswordResetOTP = async (req, res) => {
       return res.status(200).json(response);
     }
 
+    // Generate password reset OTP
+
     const otp = generateResetOTP();
 
     user.otp = await buildOtp(
@@ -975,6 +1272,8 @@ export const sendPasswordResetOTP = async (req, res) => {
     user.passwordResetExpires = undefined;
 
     await user.save();
+
+    // Send password reset email
 
     try {
       await emailService.sendPasswordResetOTP(
@@ -997,7 +1296,8 @@ export const sendPasswordResetOTP = async (req, res) => {
 
     return res.status(500).json({
       success: false,
-      message: 'Unable to process password reset',
+      message:
+        'Unable to process password reset',
     });
   }
 };
@@ -1007,19 +1307,27 @@ export const sendPasswordResetOTP = async (req, res) => {
 // POST /api/auth/forgot-password/verify
 // ============================================================
 
-export const verifyPasswordResetOTP = async (req, res) => {
+export const verifyPasswordResetOTP = async (
+  req,
+  res
+) => {
   try {
     const email = normalizeEmail(req.body.email);
 
-    const otp = String(req.body.otp ?? '').trim();
+    const otp = String(
+      req.body.otp ?? ''
+    ).trim();
 
     if (
       !EMAIL_REGEX.test(email) ||
-      !new RegExp(`^\\d{${RESET_OTP_LENGTH}}$`).test(otp)
+      !new RegExp(
+        `^\\d{${RESET_OTP_LENGTH}}$`
+      ).test(otp)
     ) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide a valid email and OTP',
+        message:
+          'Please provide a valid email and OTP',
       });
     }
 
@@ -1033,9 +1341,12 @@ export const verifyPasswordResetOTP = async (req, res) => {
     if (!user || !user.otp?.code) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid request or OTP expired',
+        message:
+          'Invalid request or OTP expired',
       });
     }
+
+    // Check OTP expiration
 
     if (
       !user.otp.expiresAt ||
@@ -1043,9 +1354,12 @@ export const verifyPasswordResetOTP = async (req, res) => {
     ) {
       return res.status(400).json({
         success: false,
-        message: 'OTP expired. Request a new OTP.',
+        message:
+          'OTP expired. Request a new OTP.',
       });
     }
+
+    // Check maximum attempts
 
     if (user.otp.attempts >= OTP_MAX_ATTEMPTS) {
       return res.status(400).json({
@@ -1061,9 +1375,17 @@ export const verifyPasswordResetOTP = async (req, res) => {
       'otp.code': user.otp.code,
       'otp.purpose': 'password_reset',
       'otp.verified': false,
-      'otp.expiresAt': { $gt: new Date() },
-      'otp.attempts': { $lt: OTP_MAX_ATTEMPTS },
+
+      'otp.expiresAt': {
+        $gt: new Date(),
+      },
+
+      'otp.attempts': {
+        $lt: OTP_MAX_ATTEMPTS,
+      },
     };
+
+    // Verify OTP
 
     const isValid = await OTPService.verifyOTP(
       otp,
@@ -1071,17 +1393,18 @@ export const verifyPasswordResetOTP = async (req, res) => {
     );
 
     if (!isValid) {
-      const updated = await User.findOneAndUpdate(
-        otpFilter,
-
-        {
-          $inc: {
-            'otp.attempts': 1,
+      const updated =
+        await User.findOneAndUpdate(
+          otpFilter,
+          {
+            $inc: {
+              'otp.attempts': 1,
+            },
           },
-        },
-
-        { new: true }
-      );
+          {
+            new: true,
+          }
+        );
 
       return res.status(400).json({
         success: false,
@@ -1090,7 +1413,8 @@ export const verifyPasswordResetOTP = async (req, res) => {
         attemptsLeft: updated
           ? Math.max(
               0,
-              OTP_MAX_ATTEMPTS - updated.otp.attempts
+              OTP_MAX_ATTEMPTS -
+                updated.otp.attempts
             )
           : 0,
       });
@@ -1098,30 +1422,34 @@ export const verifyPasswordResetOTP = async (req, res) => {
 
     // Generate password reset token
 
-    const resetToken = OTPService.generateToken();
+    const resetToken =
+      OTPService.generateToken();
 
     const hashedToken =
       OTPService.hashToken(resetToken);
 
-    const updated = await User.findOneAndUpdate(
-      otpFilter,
+    // Save hashed reset token and consume OTP
 
-      {
-        $set: {
-          passwordResetToken: hashedToken,
+    const updated =
+      await User.findOneAndUpdate(
+        otpFilter,
+        {
+          $set: {
+            passwordResetToken: hashedToken,
 
-          passwordResetExpires: new Date(
-            Date.now() + RESET_TOKEN_TTL_MS
-          ),
+            passwordResetExpires: new Date(
+              Date.now() + RESET_TOKEN_TTL_MS
+            ),
+          },
+
+          $unset: {
+            otp: 1,
+          },
         },
-
-        $unset: {
-          otp: 1,
-        },
-      },
-
-      { new: true }
-    );
+        {
+          new: true,
+        }
+      );
 
     if (!updated) {
       return res.status(400).json({
@@ -1130,6 +1458,11 @@ export const verifyPasswordResetOTP = async (req, res) => {
           'OTP expired or has already been used',
       });
     }
+
+    res.setHeader(
+      'Cache-Control',
+      'no-store'
+    );
 
     return res.status(200).json({
       success: true,
@@ -1155,7 +1488,10 @@ export const verifyPasswordResetOTP = async (req, res) => {
 // POST /api/auth/forgot-password/reset
 // ============================================================
 
-export const resetPassword = async (req, res) => {
+export const resetPassword = async (
+  req,
+  res
+) => {
   try {
     const {
       resetToken,
@@ -1191,19 +1527,23 @@ export const resetPassword = async (req, res) => {
     if (!isValidPassword(newPassword)) {
       return res.status(400).json({
         success: false,
+
         message:
           PASSWORD_RULE_MESSAGE +
           '. Password must not exceed 72 bytes.',
       });
     }
 
+    // Hash reset token
+
     const hashedToken =
       OTPService.hashToken(resetToken);
 
-    // Hash manually because findOneAndUpdate
-    // does not trigger the User pre-save middleware
+    // Hash password manually because findOneAndUpdate
+    // does not trigger User pre-save middleware
 
-    const bcrypt = (await import('bcryptjs')).default;
+    const bcrypt =
+      (await import('bcryptjs')).default;
 
     const hashedPassword = await bcrypt.hash(
       newPassword,
@@ -1222,7 +1562,6 @@ export const resetPassword = async (req, res) => {
           $gt: new Date(),
         },
       },
-
       {
         $set: {
           password: hashedPassword,
@@ -1234,27 +1573,46 @@ export const resetPassword = async (req, res) => {
           otp: 1,
         },
       },
-
-      { new: true }
+      {
+        new: true,
+      }
     );
 
     if (!user) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid or expired reset token',
+        message:
+          'Invalid or expired reset token',
       });
     }
 
+    // Ensure user has a wallet
+
     const wallet = await ensureWallet(user);
 
-    const { accessToken, refreshToken } =
-      generateTokens(user._id);
+    // Generate authentication tokens
+
+    const {
+      accessToken,
+      refreshToken,
+    } = generateTokens(user._id);
+
+    // Store tokens in HttpOnly cookies
+
+    setAuthCookies(
+      res,
+      accessToken,
+      refreshToken
+    );
+
+    res.setHeader(
+      'Cache-Control',
+      'no-store'
+    );
 
     return res.status(200).json({
       success: true,
       message: 'Password reset successful',
-      accessToken,
-      refreshToken,
       user: publicUser(user),
       wallet: publicWallet(wallet),
     });
@@ -1282,9 +1640,10 @@ export const resendOTP = async (req, res) => {
       req.body.purpose || 'registration';
 
     if (
-      !['registration', 'password_reset'].includes(
-        purpose
-      )
+      ![
+        'registration',
+        'password_reset',
+      ].includes(purpose)
     ) {
       return res.status(400).json({
         success: false,
@@ -1298,7 +1657,8 @@ export const resendOTP = async (req, res) => {
     if (!EMAIL_REGEX.test(email)) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide a valid email address',
+        message:
+          'Please provide a valid email address',
       });
     }
 
@@ -1307,13 +1667,22 @@ export const resendOTP = async (req, res) => {
     if (purpose === 'registration') {
       user = await User.findOne({
         email,
-        isEmailVerified: { $ne: true },
-        isPhoneVerified: { $ne: true },
+
+        isEmailVerified: {
+          $ne: true,
+        },
+
+        isPhoneVerified: {
+          $ne: true,
+        },
       });
     } else {
       // Reuse password reset logic
 
-      return sendPasswordResetOTP(req, res);
+      return sendPasswordResetOTP(
+        req,
+        res
+      );
     }
 
     if (!user) {
@@ -1324,17 +1693,21 @@ export const resendOTP = async (req, res) => {
       });
     }
 
+    // Check resend cooldown
+
     if (isCoolingDown(user)) {
-      const retryAfter = cooldownSecondsLeft(user);
+      const retryAfter =
+        cooldownSecondsLeft(user);
 
       return res.status(429).json({
         success: false,
         message:
           `Please wait ${retryAfter} seconds before requesting another code`,
-
         retryAfter,
       });
     }
+
+    // Generate new registration OTP
 
     const otp = generateRegistrationOTP();
 
@@ -1344,6 +1717,8 @@ export const resendOTP = async (req, res) => {
     );
 
     await user.save();
+
+    // Send new verification code
 
     const sent = await sendRegistrationCode({
       email: user.email,
@@ -1361,12 +1736,16 @@ export const resendOTP = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: 'A new code has been sent',
+
       expiresIn: OTP_TTL_MS / 1000,
       resendIn: RESEND_COOLDOWN_MS / 1000,
       codeLength: REG_OTP_LENGTH,
     });
   } catch (error) {
-    console.error('Resend OTP error:', error);
+    console.error(
+      'Resend OTP error:',
+      error
+    );
 
     return res.status(500).json({
       success: false,

@@ -48,11 +48,8 @@ const UserSchema = new mongoose.Schema(
 
     pin: {
       type: String,
-      required: [true, 'PIN is required'],
-      match: [
-        /^\d{4}$/,
-        'Enter a valid 4-digit PIN',
-      ],
+      required: false,
+      select: false,
     },
 
     role: {

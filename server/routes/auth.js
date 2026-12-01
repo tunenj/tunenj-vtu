@@ -1,4 +1,6 @@
+
 // routes/auth.js
+
 import express from 'express';
 
 import {
@@ -7,6 +9,7 @@ import {
   login,
   refresh,
   logout,
+  getMe,
   changePassword,
   sendPasswordResetOTP,
   verifyPasswordResetOTP,
@@ -18,7 +21,6 @@ import {
   validateRegister,
   validateVerifyRegistration,
   validateLogin,
-  validateRefresh,
   validateChangePassword,
   validateSendPasswordResetOTP,
   validateVerifyOTP,
@@ -30,113 +32,226 @@ import protect from '../middleware/auth.js';
 
 const router = express.Router();
 
-// Registration
+// ─── Prevent Authentication Response Caching ─────
+
+router.use((req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
+// ─── Origin Validation ───────────────────────────
+
+const allowedOrigins = (
+  process.env.FRONTEND_URL || 'http://localhost:3000'
+)
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+const validateOrigin = (req, res, next) => {
+  const origin = req.headers.origin;
+
+  // Validate browser requests
+  if (origin) {
+    if (!allowedOrigins.includes(origin)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Request origin is not allowed',
+      });
+    }
+
+    return next();
+  }
+
+  // Reject cross-site browser requests without Origin
+  if (req.headers['sec-fetch-site'] === 'cross-site') {
+    return res.status(403).json({
+      success: false,
+      message: 'Cross-site request is not allowed',
+    });
+  }
+
+  // Allow Postman and server-to-server requests
+  return next();
+};
+
+// ─── Registration ────────────────────────────────
 // POST /api/auth/register
-// Body: firstName, lastName, email, phoneNumber, password
+
 router.post(
   '/register',
+  validateOrigin,
   validateRegister,
   register
 );
 
-// Verify registration
+// ─── Verify Registration ─────────────────────────
+// POST /api/auth/register/verify
+
 router.post(
   '/register/verify',
+  validateOrigin,
   validateVerifyRegistration,
   verifyRegistration
 );
 
-// Login
+// ─── Login ───────────────────────────────────────
+// POST /api/auth/login
+
 router.post(
   '/login',
+  validateOrigin,
   validateLogin,
   login
 );
 
-// Refresh token
+// ─── Refresh Access Token ─────────────────────────
+// POST /api/auth/refresh
+// Refresh token is retrieved from HttpOnly cookies.
+// No refresh token is required in the request body.
+
 router.post(
   '/refresh',
-  validateRefresh,
+  validateOrigin,
   refresh
 );
 
-// Send password reset OTP
+// ─── Send Password Reset OTP ──────────────────────
+// POST /api/auth/forgot-password
+
 router.post(
   '/forgot-password',
+  validateOrigin,
   validateSendPasswordResetOTP,
   sendPasswordResetOTP
 );
 
-// Verify password reset OTP
+// ─── Verify Password Reset OTP ────────────────────
+// POST /api/auth/forgot-password/verify
+
 router.post(
   '/forgot-password/verify',
+  validateOrigin,
   validateVerifyOTP,
   verifyPasswordResetOTP
 );
 
-// Reset password
+// ─── Reset Password ──────────────────────────────
+// POST /api/auth/forgot-password/reset
+
 router.post(
   '/forgot-password/reset',
+  validateOrigin,
   validateCompletePasswordReset,
   resetPassword
 );
 
-// Resend OTP
+// ─── Resend OTP ──────────────────────────────────
+// POST /api/auth/resend-otp
+
 router.post(
   '/resend-otp',
+  validateOrigin,
   validateResendOTP,
   resendOTP
 );
 
-// Health check
+// ─── Health Check ────────────────────────────────
+// GET /api/auth/health
+
 router.get('/health', (req, res) => {
-  res.json({
+  return res.status(200).json({
     success: true,
     message: 'Auth service is running',
     timestamp: new Date().toISOString(),
   });
 });
 
-// Protected routes
+// ─── Logout ──────────────────────────────────────
+// POST /api/auth/logout
+// Allow logout even if the access token has expired.
+
 router.post(
   '/logout',
-  protect,
+  validateOrigin,
   logout
 );
 
+// =================================================
+// PROTECTED ROUTES
+// =================================================
+
+// ─── Get Authenticated User ───────────────────────
+// GET /api/auth/me
+// Used by the frontend AuthContext.
+
+router.get(
+  '/me',
+  protect,
+  getMe
+);
+
+// ─── Change Password ─────────────────────────────
+// POST /api/auth/change-password
+
 router.post(
   '/change-password',
+  validateOrigin,
   protect,
   validateChangePassword,
   changePassword
 );
 
-// Get user profile
+// ─── Get User Profile ────────────────────────────
+// GET /api/auth/profile
+// Retained for backward compatibility.
+
 router.get('/profile', protect, (req, res) => {
   try {
-    res.json({
+    const user = req.user;
+
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Not authenticated',
+      });
+    }
+
+    return res.status(200).json({
       success: true,
       message: 'Profile retrieved successfully',
 
       user: {
-        id: req.user.id,
-        firstName: req.user.firstName,
-        lastName: req.user.lastName,
-        email: req.user.email,
-        phone: req.user.phone,
-        phoneNumber: req.user.phone,
-        role: req.user.role,
-        isEmailVerified: req.user.isEmailVerified,
-        isPhoneVerified: req.user.isPhoneVerified,
-        isNinVerified: req.user.isNinVerified,
-        referralCode: req.user.referralCode,
-        createdAt: req.user.createdAt,
+        id: user.id,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        email: user.email,
+        phone: user.phone,
+        phoneNumber: user.phone,
+        role: user.role,
+
+        isEmailVerified: Boolean(
+          user.isEmailVerified
+        ),
+
+        isPhoneVerified: Boolean(
+          user.isPhoneVerified
+        ),
+
+        isNinVerified: Boolean(
+          user.isNinVerified
+        ),
+
+        isPinSet: Boolean(user.isPinSet),
+
+        referralCode: user.referralCode,
+        createdAt: user.createdAt,
       },
     });
-  } catch (err) {
-    console.error('Profile error:', err);
+  } catch (error) {
+    console.error('Profile error:', error.name);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: 'Unable to retrieve profile',
     });

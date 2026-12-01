@@ -1,407 +1,359 @@
-import mongoose from 'mongoose';
-import crypto   from 'crypto';
-import bcrypt   from 'bcryptjs';
-import axios    from 'axios';
-import Wallet      from '../models/Wallet.js';
-import Transaction from '../models/Transaction.js';
-import User        from '../models/User.js';
-import { TX_STATUS, TX_TYPES } from '../config/constants.js';
+import * as walletService from "../services/walletService.js";
 
-// ─────────────────────────────────────────
-// GET WALLET BALANCE
+import {
+  getTransactions,
+  getTransaction,
+  formatTransaction,
+} from "../services/transactionService.js";
+
+import { toKobo, toNaira } from "../utils/money.js";
+
+import AppError from "../utils/AppError.js";
+
+const MIN_FUNDING = 10000;     // ₦100
+const MAX_FUNDING = 10000000;  // ₦100,000
+
+// ============================================================
+// CENTRALIZED ERROR HANDLING
+// ============================================================
+
+function handleError(res, error) {
+  if (error instanceof AppError) {
+    return res.status(error.statusCode).json({
+      success: false,
+
+      message: error.message,
+    });
+  }
+
+  if (error.code === 11000) {
+    return res.status(409).json({
+      success: false,
+
+      message: "Duplicate transaction request",
+    });
+  }
+
+  console.error(
+    "Wallet operation failed:",
+    error.name
+  );
+
+  return res.status(500).json({
+    success: false,
+
+    message:
+      "Unable to complete wallet operation",
+  });
+}
+
+// ============================================================
+// GET AUTHENTICATED USER ID
+// ============================================================
+
+function getUserId(req) {
+  const userId =
+    req.user?._id || req.user?.id;
+
+  if (!userId) {
+    throw new AppError(
+      "Unauthorized request",
+      401
+    );
+  }
+
+  return userId;
+}
+
+// ============================================================
+// GET CUSTOMER DETAILS
+// ============================================================
+
+function getCustomerDetails(req) {
+  const customerName = [
+    req.user?.firstName,
+    req.user?.lastName,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+
+  const customerEmail =
+    req.user?.email?.trim().toLowerCase();
+
+  if (!customerName || !customerEmail) {
+    throw new AppError(
+      "Please complete your account profile",
+      400
+    );
+  }
+
+  return {
+    customerName,
+    customerEmail,
+  };
+}
+
+// ============================================================
+// GET /api/wallet
+// ============================================================
+
+export async function getWallet(req, res) {
+  try {
+    const userId = getUserId(req);
+
+    const wallet =
+      await walletService.getWallet(userId);
+
+    return res.status(200).json({
+      success: true,
+
+      message:
+        "Wallet retrieved successfully",
+
+      data:
+        walletService.formatWallet(wallet),
+    });
+  } catch (error) {
+    return handleError(res, error);
+  }
+}
+
+// ============================================================
 // GET /api/wallet/balance
-// ─────────────────────────────────────────
-export const getBalance = async (req, res) => {
+// ============================================================
+
+export async function getBalance(req, res) {
   try {
-    const wallet = await Wallet.findOne({ user: req.user._id });
+    const userId = getUserId(req);
 
-    if (!wallet)
-      return res.status(404).json({ message: 'Wallet not found' });
+    const wallet =
+      await walletService.getWallet(userId);
 
-    res.json({
-      balance:     wallet.balance,
-      currency:    wallet.currency,
-      isActive:    wallet.isActive,
-      lastUpdated: wallet.updatedAt,
-    });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
+    return res.status(200).json({
+      success: true,
 
-// ─────────────────────────────────────────
-// FUND WALLET VIA PAYSTACK (Initialize)
-// POST /api/wallet/fund/initialize
-// Body: { amount }
-// ─────────────────────────────────────────
-export const initializeFunding = async (req, res) => {
-  try {
-    const { amount } = req.body;
+      message:
+        "Balance retrieved successfully",
 
-    if (!amount || amount < 100)
-      return res.status(400).json({ message: 'Minimum funding amount is ₦100' });
+      data: {
+        balance: toNaira(wallet.balance),
 
-    const user      = await User.findById(req.user._id);
-    const reference = `FUND-${Date.now()}-${Math.random().toString(36).substr(2, 6).toUpperCase()}`;
+        currency: wallet.currency,
 
-    const response = await axios.post(
-      'https://api.paystack.co/transaction/initialize',
-      {
-        email:        user.email,
-        amount:       amount * 100, // Paystack uses kobo
-        reference,
-        callback_url: process.env.PAYSTACK_CALLBACK_URL,
-        metadata:     { userId: req.user._id.toString(), type: 'wallet_fund' },
+        isLocked: wallet.isLocked,
       },
-      {
-        headers: {
-          Authorization:  `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
-          'Content-Type': 'application/json',
-        },
-      }
-    );
-
-    await Transaction.create({
-      user:      req.user._id,
-      type:      TX_TYPES.WALLET_FUND,
-      amount,
-      reference,
-      status:    TX_STATUS.PENDING,
     });
-
-    res.json({
-      authorizationUrl: response.data.data.authorization_url,
-      reference,
-      amount,
-    });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+  } catch (error) {
+    return handleError(res, error);
   }
-};
+}
 
-// ─────────────────────────────────────────
-// VERIFY PAYSTACK PAYMENT & CREDIT WALLET
-// POST /api/wallet/fund/verify
-// Body: { reference }
-// ─────────────────────────────────────────
-export const verifyFunding = async (req, res) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
+// ============================================================
+// POST /api/wallet/fund
+// ============================================================
 
+export async function fundWallet(req, res) {
   try {
-    const { reference } = req.body;
+    const userId = getUserId(req);
 
-    if (!reference)
-      return res.status(400).json({ message: 'Reference is required' });
+    const {
+      customerName,
+      customerEmail,
+    } = getCustomerDetails(req);
 
-    const existingTx = await Transaction.findOne({ reference });
-    if (!existingTx)
-      return res.status(404).json({ message: 'Transaction not found' });
-    if (existingTx.status === TX_STATUS.SUCCESS)
-      return res.status(400).json({ message: 'Transaction already processed' });
+    let amount;
 
-    const paystackRes = await axios.get(
-      `https://api.paystack.co/transaction/verify/${reference}`,
-      { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` } }
-    );
+    // Convert funding amount from naira to kobo
 
-    const { status, amount } = paystackRes.data.data;
-
-    if (status !== 'success') {
-      existingTx.status = TX_STATUS.FAILED;
-      await existingTx.save();
-      await session.abortTransaction();
-      return res.status(400).json({ message: 'Payment verification failed' });
+    try {
+      amount = toKobo(req.body?.amount);
+    } catch {
+      throw new AppError(
+        "Please provide a valid funding amount",
+        400
+      );
     }
 
-    const amountInNaira = amount / 100;
+    // Validate minimum funding amount
 
-    const wallet = await Wallet.findOneAndUpdate(
-      { user: req.user._id },
-      { $inc: { balance: amountInNaira } },
-      { new: true, session }
+    if (amount < MIN_FUNDING) {
+      throw new AppError(
+        "Minimum funding amount is ₦100",
+        400
+      );
+    }
+
+    // Validate maximum funding amount
+
+    if (amount > MAX_FUNDING) {
+      throw new AppError(
+        "Maximum funding amount is ₦100,000",
+        400
+      );
+    }
+
+    // Validate idempotency key
+
+    const idempotencyKey =
+      req.get("Idempotency-Key");
+
+    if (
+      !idempotencyKey ||
+      !idempotencyKey.trim()
+    ) {
+      throw new AppError(
+        "Idempotency-Key header is required",
+        400
+      );
+    }
+
+    if (idempotencyKey.length > 128) {
+      throw new AppError(
+        "Invalid idempotency key",
+        400
+      );
+    }
+
+    // Initialize Monnify payment
+
+    const transaction =
+      await walletService.initializeFunding({
+        userId,
+
+        amount,
+
+        idempotencyKey,
+
+        customerName,
+
+        customerEmail,
+      });
+
+    const paymentAvailable =
+      transaction.status === "pending" &&
+      transaction.paymentInitializationStatus ===
+        "initialized" &&
+      Boolean(transaction.paymentUrl);
+
+    res.setHeader(
+      "Cache-Control",
+      "no-store"
     );
 
-    existingTx.status      = TX_STATUS.SUCCESS;
-    existingTx.providerRef = paystackRes.data.data.id;
-    existingTx.meta        = { channel: paystackRes.data.data.channel };
-    await existingTx.save({ session });
+    // Return payment details
 
-    await session.commitTransaction();
+    return res.status(200).json({
+      success: true,
 
-    res.json({
-      message:      'Wallet funded successfully',
-      amountFunded: amountInNaira,
-      newBalance:   wallet.balance,
-      reference,
+      message:
+        transaction.status === "successful"
+          ? "Payment already completed"
+          : "Payment initialized successfully",
+
+      data: {
+        ...formatTransaction(transaction),
+
+        provider: transaction.provider,
+
+        providerReference:
+          transaction.providerReference || null,
+
+        paymentUrl:
+          paymentAvailable
+            ? transaction.paymentUrl
+            : null,
+
+        paymentAvailable,
+
+        paymentInitializationStatus:
+          transaction.paymentInitializationStatus,
+      },
     });
-  } catch (err) {
-    await session.abortTransaction();
-    res.status(500).json({ message: err.message });
-  } finally {
-    session.endSession();
+  } catch (error) {
+    return handleError(res, error);
   }
-};
+}
 
-// ─────────────────────────────────────────
-// PAYSTACK WEBHOOK (called by Paystack server)
-// POST /api/wallet/webhook/paystack
-// ─────────────────────────────────────────
-export const paystackWebhook = async (req, res) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
+// ============================================================
+// GET /api/wallet/transactions
+// ============================================================
 
+export async function getWalletTransactions(
+  req,
+  res
+) {
   try {
-    const hash = crypto
-      .createHmac('sha512', process.env.PAYSTACK_SECRET_KEY)
-      .update(JSON.stringify(req.body))
-      .digest('hex');
+    const userId = getUserId(req);
 
-    if (hash !== req.headers['x-paystack-signature'])
-      return res.status(401).json({ message: 'Invalid signature' });
+    const data = await getTransactions(
+      userId,
+      req.query
+    );
 
-    const { event, data } = req.body;
+    return res.status(200).json({
+      success: true,
 
-    if (event === 'charge.success') {
-      const { reference, amount, metadata } = data;
-      const userId = metadata?.userId;
+      message:
+        "Transactions retrieved successfully",
 
-      if (!userId) {
-        await session.abortTransaction();
-        return res.sendStatus(200);
-      }
+      data,
+    });
+  } catch (error) {
+    return handleError(res, error);
+  }
+}
 
-      const tx = await Transaction.findOne({ reference }).session(session);
-      if (!tx || tx.status === TX_STATUS.SUCCESS) {
-        await session.abortTransaction();
-        return res.sendStatus(200);
-      }
+// ============================================================
+// GET /api/wallet/verify/:reference
+// ============================================================
 
-      const amountInNaira = amount / 100;
+// Read the locally recorded payment status.
+// The verified Monnify webhook updates this status.
 
-      await Wallet.findOneAndUpdate(
-        { user: userId },
-        { $inc: { balance: amountInNaira } },
-        { session }
+export async function verifyFunding(req, res) {
+  try {
+    const userId = getUserId(req);
+
+    const reference =
+      req.params.reference?.trim();
+
+    if (!reference) {
+      throw new AppError(
+        "Funding reference is required",
+        400
+      );
+    }
+
+    const transaction =
+      await getTransaction(
+        userId,
+        reference
       );
 
-      tx.status      = TX_STATUS.SUCCESS;
-      tx.providerRef = data.id;
-      await tx.save({ session });
-
-      await session.commitTransaction();
+    if (
+      transaction.type !== "wallet-funding"
+    ) {
+      throw new AppError(
+        "Funding transaction not found",
+        404
+      );
     }
 
-    res.sendStatus(200);
-  } catch (err) {
-    await session.abortTransaction();
-    console.error('Webhook error:', err.message);
-    res.sendStatus(500);
-  } finally {
-    session.endSession();
-  }
-};
-
-// ─────────────────────────────────────────
-// TRANSFER / SEND TO ANOTHER USER
-// POST /api/wallet/transfer
-// Body: { recipientPhone, amount, pin }
-// ─────────────────────────────────────────
-export const transfer = async (req, res) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
-    const { recipientPhone, amount, pin } = req.body;
-    const senderId = req.user._id;
-
-    if (!amount || amount < 50)
-      return res.status(400).json({ message: 'Minimum transfer is ₦50' });
-
-    const sender   = await User.findById(senderId);
-    const pinMatch = await bcrypt.compare(pin, sender.pin || '');
-    if (!pinMatch)
-      return res.status(401).json({ message: 'Incorrect transaction PIN' });
-
-    const recipient = await User.findOne({ phone: recipientPhone });
-    if (!recipient)
-      return res.status(404).json({ message: 'Recipient not found' });
-    if (recipient._id.toString() === senderId.toString())
-      return res.status(400).json({ message: 'Cannot transfer to yourself' });
-
-    const senderWallet = await Wallet.findOne({ user: senderId }).session(session);
-    if (!senderWallet || senderWallet.balance < amount)
-      return res.status(400).json({ message: 'Insufficient balance' });
-
-    const ref = `TRF-${Date.now()}`;
-
-    senderWallet.balance -= amount;
-    await senderWallet.save({ session });
-
-    await Wallet.findOneAndUpdate(
-      { user: recipient._id },
-      { $inc: { balance: amount } },
-      { session }
+    res.setHeader(
+      "Cache-Control",
+      "no-store"
     );
 
-    await Transaction.insertMany([
-      {
-        user:      senderId,
-        type:      'transfer_out',
-        amount,
-        reference: `${ref}-OUT`,
-        status:    TX_STATUS.SUCCESS,
-        meta:      { recipientId: recipient._id, recipientPhone },
-      },
-      {
-        user:      recipient._id,
-        type:      'transfer_in',
-        amount,
-        reference: `${ref}-IN`,
-        status:    TX_STATUS.SUCCESS,
-        meta:      { senderId, senderPhone: sender.phone },
-      },
-    ], { session });
+    return res.status(200).json({
+      success: true,
 
-    await session.commitTransaction();
+      message:
+        "Funding status retrieved successfully",
 
-    res.json({
-      message:    `₦${amount} sent to ${recipient.name} successfully`,
-      newBalance: senderWallet.balance,
-      reference:  ref,
+      data: transaction,
     });
-  } catch (err) {
-    await session.abortTransaction();
-    res.status(500).json({ message: err.message });
-  } finally {
-    session.endSession();
+  } catch (error) {
+    return handleError(res, error);
   }
-};
-
-// ─────────────────────────────────────────
-// GET TRANSACTION HISTORY
-// GET /api/wallet/transactions?page=1&limit=20&type=airtime
-// ─────────────────────────────────────────
-export const getTransactions = async (req, res) => {
-  try {
-    const { page = 1, limit = 20, type, status } = req.query;
-    const skip = (page - 1) * limit;
-
-    const filter = { user: req.user._id };
-    if (type)   filter.type   = type;
-    if (status) filter.status = status;
-
-    const [transactions, total] = await Promise.all([
-      Transaction.find(filter)
-        .sort({ createdAt: -1 })
-        .skip(Number(skip))
-        .limit(Number(limit))
-        .lean(),
-      Transaction.countDocuments(filter),
-    ]);
-
-    res.json({
-      transactions,
-      pagination: {
-        total,
-        page:    Number(page),
-        pages:   Math.ceil(total / limit),
-        hasNext: skip + transactions.length < total,
-      },
-    });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
-
-// ─────────────────────────────────────────
-// GET SINGLE TRANSACTION
-// GET /api/wallet/transactions/:reference
-// ─────────────────────────────────────────
-export const getTransaction = async (req, res) => {
-  try {
-    const tx = await Transaction.findOne({
-      reference: req.params.reference,
-      user:      req.user._id,
-    });
-
-    if (!tx)
-      return res.status(404).json({ message: 'Transaction not found' });
-
-    res.json(tx);
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
-
-// ─────────────────────────────────────────
-// SET TRANSACTION PIN
-// POST /api/wallet/pin/set
-// Body: { pin } — 4-digit string
-// ─────────────────────────────────────────
-export const setPin = async (req, res) => {
-  try {
-    const { pin } = req.body;
-
-    if (!/^\d{4}$/.test(pin))
-      return res.status(400).json({ message: 'PIN must be exactly 4 digits' });
-
-    const hashedPin = await bcrypt.hash(pin, 12);
-    await User.findByIdAndUpdate(req.user._id, { pin: hashedPin });
-
-    res.json({ message: 'Transaction PIN set successfully' });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
-
-// ─────────────────────────────────────────
-// WALLET SUMMARY (stats for dashboard)
-// GET /api/wallet/summary
-// ─────────────────────────────────────────
-export const getSummary = async (req, res) => {
-  try {
-    const userId       = req.user._id;
-    const startOfMonth = new Date();
-    startOfMonth.setDate(1);
-    startOfMonth.setHours(0, 0, 0, 0);
-
-    const [wallet, stats] = await Promise.all([
-      Wallet.findOne({ user: userId }),
-      Transaction.aggregate([
-        {
-          $match: {
-            user:      new mongoose.Types.ObjectId(userId),
-            createdAt: { $gte: startOfMonth },
-            status:    TX_STATUS.SUCCESS,
-          },
-        },
-        {
-          $group: {
-            _id:         '$type',
-            totalAmount: { $sum: '$amount' },
-            count:       { $sum: 1 },
-          },
-        },
-      ]),
-    ]);
-
-    const summary = stats.reduce((acc, item) => {
-      acc[item._id] = { total: item.totalAmount, count: item.count };
-      return acc;
-    }, {});
-
-    res.json({
-      balance:  wallet?.balance || 0,
-      currency: 'NGN',
-      thisMonth: {
-        airtime:   summary.airtime       || { total: 0, count: 0 },
-        data:      summary.data          || { total: 0, count: 0 },
-        funded:    summary.wallet_fund   || { total: 0, count: 0 },
-        transfers: summary.transfer_out  || { total: 0, count: 0 },
-      },
-    });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
+}

@@ -1,117 +1,218 @@
 // services/monnifyService.js
 
-// Reuse the shared Monnify token cache from identityService.
-// Both services must use the same token so we don't authenticate twice.
-import { getAccessToken } from './identityService.js';
+import axios from 'axios';
 
-const MONNIFY_BASE_URL =
-  process.env.MONNIFY_BASE_URL || 'https://sandbox.monnify.com';
+import monnifyConfig, {
+  validateMonnifyConfig,
+} from '../config/monnify.js';
 
-const MONNIFY_API_KEY = process.env.MONNIFY_API_KEY;
-const MONNIFY_SECRET_KEY = process.env.MONNIFY_SECRET_KEY;
-const MONNIFY_CONTRACT_CODE = process.env.MONNIFY_CONTRACT_CODE;
+const monnifyApi = axios.create({
+  baseURL: monnifyConfig.baseURL,
+  timeout: 30000,
 
-// Reserved accounts are mocked ONLY when MONNIFY_MOCK is explicitly 'true'.
-// This is a SEPARATE flag from NIN_MOCK — NIN verification needs mocking in
-// Sandbox (it's Live-only on Monnify), but reserved accounts work fine in
-// Sandbox and should call the real API.
-const MOCK_MODE =
-  !MONNIFY_API_KEY || !MONNIFY_SECRET_KEY || process.env.MONNIFY_MOCK === 'true';
+  headers: {
+    'Content-Type': 'application/json',
+  },
+});
 
-// ─── MOCK ──────────────────────────────────────────────────────────────────
-const mockCreateReservedAccount = async ({ user }) => {
-  await new Promise((r) => setTimeout(r, 500));
+let cachedToken = null;
+let tokenExpiresAt = 0;
+let tokenRequest = null;
 
-  // Deterministic, numeric-only 10-digit fake account number.
-  // Uses the user's ObjectId converted from hex to decimal so it looks
-  // like a real Monnify account (e.g. "7206930470").
-  const hex = String(user._id).slice(-8);          // 8 hex chars
-  const num = parseInt(hex, 16);                    // integer
-  const digits = String(num).padStart(10, '0').slice(-10);
-  const accountNumber = `7${digits.slice(1)}`;      // force leading 7
+// ============================================================
+// GET MONNIFY ACCESS TOKEN
+// ============================================================
 
-  return {
-    accountNumber,
-    bankName: 'Wema Bank',
-    accountName: `${user.firstName} ${user.lastName}`.toUpperCase() + ' - TUNENJ',
-    provider: 'monnify',
-    reference: `TUN-${user._id}`,
-  };
-};
+export const getMonnifyToken = async () => {
+  validateMonnifyConfig();
 
-// ─── REAL ──────────────────────────────────────────────────────────────────
-const realCreateReservedAccount = async ({ user }) => {
-  if (!MONNIFY_CONTRACT_CODE) {
-    throw new Error('MONNIFY_CONTRACT_CODE is missing from environment');
+  if (
+    cachedToken &&
+    Date.now() < tokenExpiresAt
+  ) {
+    return cachedToken;
   }
 
-  // Monnify requires the customer's NIN or BVN to link the reserved account.
-  // The NIN is stored on `pendingNin` during /register and cleared only
-  // after the wallet is created (see authController.verifyRegistration).
-  const rawNin = user.pendingNin || user.ninRaw;
-  if (!rawNin) {
+  if (tokenRequest) {
+    return tokenRequest;
+  }
+
+  tokenRequest = (async () => {
+    const credentials = Buffer.from(
+      `${monnifyConfig.apiKey}:${monnifyConfig.secretKey}`
+    ).toString('base64');
+
+    const response = await monnifyApi.post(
+      '/api/v1/auth/login',
+      {},
+      {
+        headers: {
+          Authorization: `Basic ${credentials}`,
+        },
+      }
+    );
+
+    const result = response.data;
+
+    if (
+      !result.requestSuccessful ||
+      !result.responseBody?.accessToken
+    ) {
+      throw new Error(
+        'Unable to authenticate with Monnify'
+      );
+    }
+
+    cachedToken =
+      result.responseBody.accessToken;
+
+    const expiresIn = Number(
+      result.responseBody.expiresIn || 3600
+    );
+
+    tokenExpiresAt =
+      Date.now() +
+      Math.max(0, expiresIn - 60) * 1000;
+
+    return cachedToken;
+  })();
+
+  try {
+    return await tokenRequest;
+  } finally {
+    tokenRequest = null;
+  }
+};
+
+// ============================================================
+// INITIALIZE PAYMENT
+// ============================================================
+
+export const initializeMonnifyPayment = async ({
+  amount,
+  customerName,
+  customerEmail,
+  paymentReference,
+}) => {
+  validateMonnifyConfig();
+
+  if (
+    !Number.isFinite(amount) ||
+    amount <= 0
+  ) {
+    throw new Error('Invalid payment amount');
+  }
+
+  if (
+    !customerEmail ||
+    !paymentReference
+  ) {
     throw new Error(
-      'Cannot create reserved account: no NIN on the user document. ' +
-        'Ensure pendingNin is set at /register and is not cleared before this call.'
+      'Missing payment details'
     );
   }
 
-  const token = await getAccessToken();
+  const accessToken =
+    await getMonnifyToken();
 
-  const body = {
-    accountReference: `TUN-${user._id}`,
-    accountName: `${user.firstName} ${user.lastName}`.toUpperCase(),
+  const payload = {
+    amount,
+
+    customerName,
+
+    customerEmail,
+
+    paymentReference,
+
+    paymentDescription: 'Tunenj Wallet Funding',
+
     currencyCode: 'NGN',
-    contractCode: MONNIFY_CONTRACT_CODE,
-    customerEmail: user.email,
-    customerName: `${user.firstName} ${user.lastName}`,
-    nin: rawNin,
-    getAllAvailableBanks: false,
-    preferredBanks: ['035'], // 035 = Wema Bank
+
+    contractCode:
+      monnifyConfig.contractCode,
+
+    redirectUrl:
+      monnifyConfig.redirectUrl,
+
+    paymentMethods: [
+      'ACCOUNT_TRANSFER',
+      'CARD',
+    ],
   };
 
-  const res = await fetch(
-    `${MONNIFY_BASE_URL}/api/v2/bank-transfer/reserved-accounts`,
+  const response = await monnifyApi.post(
+    '/api/v1/merchant/transactions/init-transaction',
+    payload,
     {
-      method: 'POST',
       headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
       },
-      body: JSON.stringify(body),
     }
   );
 
-  const json = await res.json();
+  const result = response.data;
 
-  if (!res.ok || !json.requestSuccessful) {
-    console.error('Monnify reserved account error:', {
-      status: res.status,
-      responseMessage: json.responseMessage,
-      responseCode: json.responseCode,
-      responseBody: json.responseBody,
-    });
-    throw new Error(json.responseMessage || 'Reserved account creation failed');
-  }
-
-  const accounts = json.responseBody.accounts || [];
-  const primary = accounts[0];
-
-  if (!primary || !primary.accountNumber) {
-    throw new Error('Monnify did not return an account number');
+  if (
+    !result.requestSuccessful ||
+    !result.responseBody?.checkoutUrl ||
+    !result.responseBody?.transactionReference
+  ) {
+    throw new Error(
+      'Unable to initialize Monnify payment'
+    );
   }
 
   return {
-    accountNumber: primary.accountNumber,
-    bankName: primary.bankName,
-    accountName: json.responseBody.accountName || primary.accountName,
-    provider: 'monnify',
-    reference: json.responseBody.accountReference,
+    paymentReference:
+      result.responseBody.paymentReference,
+
+    transactionReference:
+      result.responseBody.transactionReference,
+
+    checkoutUrl:
+      result.responseBody.checkoutUrl,
   };
 };
 
-// ─── PUBLIC ────────────────────────────────────────────────────────────────
-export const createReservedAccount = async ({ user }) => {
-  if (MOCK_MODE) return mockCreateReservedAccount({ user });
-  return realCreateReservedAccount({ user });
+// ============================================================
+// VERIFY PAYMENT
+// ============================================================
+
+export const verifyMonnifyPayment = async (
+  paymentReference
+) => {
+  if (!paymentReference) {
+    throw new Error(
+      'Payment reference is required'
+    );
+  }
+
+  const accessToken =
+    await getMonnifyToken();
+
+  const response = await monnifyApi.get(
+    '/api/v2/merchant/transactions/query',
+    {
+      params: {
+        paymentReference,
+      },
+
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
+
+  const result = response.data;
+
+  if (
+    !result.requestSuccessful ||
+    !result.responseBody
+  ) {
+    throw new Error(
+      'Unable to verify Monnify payment'
+    );
+  }
+
+  return result.responseBody;
 };

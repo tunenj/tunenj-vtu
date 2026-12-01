@@ -1,22 +1,35 @@
-import { Router } from 'express';
-import protect from '../middleware/auth.js';
-import * as wallet from '../controllers/walletController.js';
+import express from "express";
 
-const router = Router();
+import protect from "../middleware/auth.js";
 
-// Public (Paystack calls this — no JWT)
-router.post('/webhook/paystack', wallet.paystackWebhook);
+import {
+  getWallet,
+  getBalance,
+  fundWallet,
+  getWalletTransactions,
+  verifyFunding,
+} from "../controllers/walletController.js";
 
-// All routes below require login
+const router = express.Router();
+
+// All wallet endpoints require authentication
+
 router.use(protect);
 
-router.get('/balance',                    wallet.getBalance);
-router.get('/summary',                    wallet.getSummary);
-router.post('/fund/initialize',           wallet.initializeFunding);
-router.post('/fund/verify',               wallet.verifyFunding);
-router.post('/transfer',                  wallet.transfer);
-router.post('/pin/set',                   wallet.setPin);
-router.get('/transactions',               wallet.getTransactions);
-router.get('/transactions/:reference',    wallet.getTransaction);
+router.get("/", getWallet);
+
+router.get("/balance", getBalance);
+
+router.post("/fund", fundWallet);
+
+router.get(
+  "/transactions",
+  getWalletTransactions
+);
+
+router.get(
+  "/verify/:reference",
+  verifyFunding
+);
 
 export default router;

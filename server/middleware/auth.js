@@ -1,144 +1,207 @@
 // middleware/auth.js
+
 import jwt from 'jsonwebtoken';
 import User from '../models/User.js';
 
-/**
- * Verify the Bearer access token and attach the user to `req.user`.
- *
- * @route   All protected routes
- * @access  Private
- * @header  Authorization: Bearer <accessToken>
- *
- * On success:  sets `req.user` (a Mongoose doc without the password field)
- * On failure:  returns 401 with { success: false, message }
- */
+// ============================================================
+// EXTRACT ACCESS TOKEN
+// ============================================================
+
+const getAccessToken = (req) => {
+  // Retrieve token from HttpOnly cookie
+  if (req.cookies?.accessToken) {
+    return req.cookies.accessToken;
+  }
+
+  // Support Bearer tokens for Postman and API clients
+  const authHeader = req.headers.authorization;
+
+  if (authHeader?.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+
+  return null;
+};
+
+// ============================================================
+// PROTECT ROUTES
+// ============================================================
+
 const protect = async (req, res, next) => {
   try {
-    // ─── 1. Extract the token ────────────────────────────────────────────
-    let token;
-
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      token = authHeader.slice(7).trim(); // "Bearer ".length === 7
-    }
+    const token = getAccessToken(req);
 
     if (!token) {
       return res.status(401).json({
         success: false,
         message: 'Not authorized, no token',
+        code: 'TOKEN_MISSING',
       });
     }
 
-    // ─── 2. Verify the token ─────────────────────────────────────────────
-    let decoded;
-    try {
-      decoded = jwt.verify(token, process.env.JWT_SECRET);
-    } catch (err) {
-      if (err.name === 'TokenExpiredError') {
-        return res.status(401).json({
-          success: false,
-          message: 'Token expired',
-          code: 'TOKEN_EXPIRED', // lets the app trigger a refresh
-        });
+    // Verify access token
+    const decoded = jwt.verify(
+      token,
+      process.env.JWT_SECRET,
+      {
+        algorithms: ['HS256'],
       }
-      return res.status(401).json({
-        success: false,
-        message: 'Not authorized, token failed',
-      });
-    }
+    );
 
     if (!decoded?.id) {
       return res.status(401).json({
         success: false,
-        message: 'Not authorized, invalid token payload',
+        message: 'Invalid authentication token',
+        code: 'TOKEN_INVALID',
       });
     }
 
-    // ─── 3. Load the user ────────────────────────────────────────────────
-    const user = await User.findById(decoded.id).select('-password -pin');
+    // Retrieve authenticated user
+    const user = await User.findById(
+      decoded.id
+    ).select(
+      '-password -pin -otp -passwordResetToken -passwordResetExpires -ninHash -pendingNin'
+    );
 
     if (!user) {
       return res.status(401).json({
         success: false,
-        message: 'Not authorized, user not found',
+        message: 'User no longer exists',
+        code: 'USER_NOT_FOUND',
       });
     }
 
-    // ─── 4. Make sure the account is actually verified ───────────────────
-    if (!user.isEmailVerified && !user.isPhoneVerified) {
+    // Ensure account is verified
+    if (
+      !user.isEmailVerified &&
+      !user.isPhoneVerified
+    ) {
       return res.status(403).json({
         success: false,
-        message: 'Please verify your account to continue.',
-        needsVerification: true,
-        email: user.email,
+        message: 'Please verify your account',
+        code: 'ACCOUNT_NOT_VERIFIED',
       });
     }
 
-    // ─── 5. Attach and continue ──────────────────────────────────────────
+    // Attach authenticated user to request
     req.user = user;
+
     return next();
   } catch (error) {
-    console.error('Auth middleware error:', error);
+    if (error.name === 'TokenExpiredError') {
+      return res.status(401).json({
+        success: false,
+        message: 'Access token has expired',
+        code: 'TOKEN_EXPIRED',
+      });
+    }
+
+    if (
+      error.name === 'JsonWebTokenError' ||
+      error.name === 'NotBeforeError' ||
+      error.name === 'CastError'
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid authentication token',
+        code: 'TOKEN_INVALID',
+      });
+    }
+
+    console.error(
+      'Authentication middleware error:',
+      error.name
+    );
+
     return res.status(500).json({
       success: false,
-      message: 'Something went wrong. Please try again.',
+      message: 'Unable to authenticate user',
     });
   }
 };
 
-/**
- * Role-based access control.
- * Use AFTER `protect`:
- *   router.post('/admin/thing', protect, authorize('admin'), handler)
- *
- * @param  {...string} roles  Allowed roles, e.g. 'admin', 'reseller'
- * @returns {Function}        Express middleware
- */
-export const authorize = (...roles) => (req, res, next) => {
-  if (!req.user) {
-    return res.status(401).json({
-      success: false,
-      message: 'Not authorized, no user context',
-    });
-  }
+// ============================================================
+// ROLE-BASED AUTHORIZATION
+// ============================================================
 
-  if (!roles.includes(req.user.role)) {
-    return res.status(403).json({
-      success: false,
-      message: 'You do not have permission to perform this action',
-    });
-  }
+export const authorize = (...roles) => {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Not authenticated',
+      });
+    }
 
-  return next();
+    if (!roles.includes(req.user.role)) {
+      return res.status(403).json({
+        success: false,
+        message:
+          'You do not have permission to access this resource',
+        code: 'ACCESS_DENIED',
+      });
+    }
+
+    return next();
+  };
 };
 
-/**
- * Optional auth — attach `req.user` if a valid token is present,
- * otherwise continue as an anonymous request.
- * Useful for endpoints that behave differently for logged-in users
- * (e.g. public product listings that show "favorited" state).
- */
-export const optionalAuth = async (req, res, next) => {
+// ============================================================
+// OPTIONAL AUTHENTICATION
+// ============================================================
+
+export const optionalAuth = async (
+  req,
+  res,
+  next
+) => {
+  req.user = null;
+
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    const token = getAccessToken(req);
+
+    if (!token) {
       return next();
     }
 
-    const token = authHeader.slice(7).trim();
-    if (!token) return next();
+    const decoded = jwt.verify(
+      token,
+      process.env.JWT_SECRET,
+      {
+        algorithms: ['HS256'],
+      }
+    );
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    if (!decoded?.id) return next();
+    if (!decoded?.id) {
+      return next();
+    }
 
-    const user = await User.findById(decoded.id).select('-password -pin');
-    if (user) req.user = user;
+    const user = await User.findById(
+      decoded.id
+    ).select(
+      '-password -pin -otp -passwordResetToken -passwordResetExpires -ninHash -pendingNin'
+    );
+
+    if (
+      user &&
+      (
+        user.isEmailVerified ||
+        user.isPhoneVerified
+      )
+    ) {
+      req.user = user;
+    }
 
     return next();
-  } catch {
-    // Silently ignore bad/expired tokens on optional routes
+  } catch (error) {
+    req.user = null;
+
     return next();
   }
 };
+
+// ============================================================
+// EXPORT PROTECT MIDDLEWARE
+// ============================================================
 
 export default protect;
